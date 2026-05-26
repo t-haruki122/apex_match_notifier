@@ -8,6 +8,7 @@ import time
 import queue
 import threading
 from scipy import signal
+from audio_preprocess import trim_silence, zero_mean
 
 # 一致度の閾値（0.0〜1.0の範囲で調整）
 THRESHOLD = 0.5
@@ -49,9 +50,29 @@ d = Debugger()
 
 # --- Discord通知を送る関数 ---
 def send_discord_notification():
-    return
-    data = {"content": f"<@{USER_ID}> マッチしたよ！", "username": "Apex音声通知Bot"}
-    requests.post(WEBHOOK_URL, json=data)
+    if not WEBHOOK_URL:
+        print("WEBHOOK_URL is not set")
+        return
+    if not USER_ID:
+        print("USER_ID is not set")
+        return
+
+    user_id = "".join(ch for ch in USER_ID if ch.isdigit())
+    if not user_id:
+        print("USER_ID does not contain digits")
+        return
+
+    data = {
+        "content": f"<@{user_id}> マッチしたよ！",
+        "username": "Apex音声通知Bot",
+        "allowed_mentions": {"users": [user_id], "parse": []},
+    }
+    try:
+        response = requests.post(WEBHOOK_URL, json=data, timeout=10)
+        if not response.ok:
+            print(f"Discord webhook failed: {response.status_code} {response.text}")
+    except requests.RequestException as exc:
+        print(f"Discord webhook error: {exc}")
 
 # --- レコーダースレッド  ---
 def audio_recorder(sample_rate, frames):
@@ -70,9 +91,9 @@ def audio_recorder(sample_rate, frames):
 
 # --- 相関スレッド ---
 def audio_processor(template_data, frames):
-    audio_buffer = np.zeros(frames * 2)
     template_len = len(template_data)
     template_energy = np.sum(template_data ** 2)
+    audio_buffer = np.zeros(template_len + frames)
     
     print("解析スレッドを開始しました。")
     while True:
@@ -89,8 +110,9 @@ def audio_processor(template_data, frames):
 
         abs_corr = np.abs(correlation)
         max_index = int(np.argmax(abs_corr))
-        max_corr = abs_corr[max_index]
         window = audio_buffer[max_index:max_index + template_len]
+        window = zero_mean(window)
+        max_corr = np.abs(np.dot(window, template_data))
         norm_factor = np.sqrt(np.sum(window ** 2) * template_energy)
 
         similarity = max_corr / norm_factor if norm_factor > 0 else 0
@@ -112,6 +134,11 @@ def main():
     template_data, template_sr = sf.read('wave/match.wav')
     if template_data.ndim > 1:
         template_data = np.mean(template_data, axis=1)
+
+    template_data = trim_silence(template_data, template_sr)
+    template_data = zero_mean(template_data)
+    if template_data.size == 0:
+        raise ValueError("match.wav is silent after trimming")
 
     # 処理負荷を下げるために0.5秒分を1フレームとする
     FRAMES = int(template_sr * PROCESS_INTERVAL)
